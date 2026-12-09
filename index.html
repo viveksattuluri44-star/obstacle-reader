@@ -1,58 +1,125 @@
 <!DOCTYPE html>
 <html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 8px; }
+  button { font-size: 20px; padding: 12px 24px; }
+  #status { font-size: 18px; margin: 10px 0; }
+  #wrap { position: relative; width: 100%; }
+  #cam { width: 100%; display: block; }
+  #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+</style>
+</head>
 <body>
-<video id="cam" autoplay playsinline muted style="width:100%"></video>
 <button id="start">Start</button>
+<div id="status">Press Start</div>
+<div id="wrap">
+  <video id="cam" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
 
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
 <script>
 const video = document.getElementById('cam');
-let lastSpoken = {};          // label -> timestamp, to avoid repeating
+const canvas = document.getElementById('overlay');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
 const COOLDOWN_MS = 4000;
+const lastSpoken = {};
+
+const COLORS = ['#e6194b','#3cb44b','#4363d8','#f58231','#911eb4','#008080','#f032e6','#9a6324'];
+function colorFor(label) {
+  let h = 0;
+  for (const c of label) h = (h * 31 + c.charCodeAt(0)) % COLORS.length;
+  return COLORS[h];
+}
 
 function speak(text) {
-  if (speechSynthesis.speaking) return;      // don't pile up
+  if (speechSynthesis.speaking) return false;   // busy, try again next frame
   speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+  return true;
 }
 
 function describe(pred, frameW) {
-  const [x, , w, h] = pred.bbox;
+  const [x, , w] = pred.bbox;
   const cx = x + w / 2;
   const side = cx < frameW / 3 ? 'on your left'
              : cx > 2 * frameW / 3 ? 'on your right' : 'ahead';
   return `${pred.class} ${side}`;
 }
 
-async function loop(model) {
-  const preds = await model.detect(video);
-  const frameW = video.videoWidth, frameH = video.videoHeight;
+function draw(preds) {
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const fontSize = Math.max(16, Math.round(canvas.width / 30));
+  ctx.font = `bold ${fontSize}px sans-serif`;
+  ctx.lineWidth = Math.max(3, Math.round(canvas.width / 200));
 
-  // Rank by bounding-box area as a rough "closeness" proxy
-  const ranked = preds
-    .filter(p => p.score > 0.6)
-    .sort((a, b) => (b.bbox[2]*b.bbox[3]) - (a.bbox[2]*a.bbox[3]));
+  for (const p of preds) {
+    const [x, y, w, h] = p.bbox;
+    const color = colorFor(p.class);
+    ctx.strokeStyle = color;
+    ctx.strokeRect(x, y, w, h);
 
-  const top = ranked[0];
-  if (top) {
-    const msg = describe(top, frameW);
-    const now = Date.now();
-    if (!lastSpoken[msg] || now - lastSpoken[msg] > COOLDOWN_MS) {
-      lastSpoken[msg] = now;
-      speak(msg);
-    }
+    const label = `${p.class} ${Math.round(p.score * 100)}%`;
+    const tw = ctx.measureText(label).width + 8;
+    ctx.fillStyle = color;
+    ctx.fillRect(x, Math.max(0, y - fontSize - 6), tw, fontSize + 6);
+    ctx.fillStyle = 'white';
+    ctx.fillText(label, x + 4, Math.max(fontSize, y - 6));
   }
-  setTimeout(() => loop(model), 300);   // ~3 fps is plenty
+}
+
+async function loop(model) {
+  try {
+    if (video.videoWidth > 0) {
+      const preds = (await model.detect(video)).filter(p => p.score > 0.5);
+      draw(preds);
+
+      if (preds.length === 0) {
+        statusEl.textContent = 'Running... nothing detected';
+      } else {
+        statusEl.textContent = 'Detected: ' + preds.map(p => p.class).join(', ');
+
+        // Largest box = rough "closest" object
+        preds.sort((a, b) => (b.bbox[2]*b.bbox[3]) - (a.bbox[2]*a.bbox[3]));
+        const msg = describe(preds[0], video.videoWidth);
+        const now = Date.now();
+        if (!lastSpoken[msg] || now - lastSpoken[msg] > COOLDOWN_MS) {
+          if (speak(msg)) lastSpoken[msg] = now;   // only mark if actually spoken
+        }
+      }
+    }
+  } catch (err) {
+    statusEl.textContent = 'Error: ' + err.message;
+    console.error(err);
+  }
+  setTimeout(() => loop(model), 250);
 }
 
 document.getElementById('start').onclick = async () => {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: 'environment' }   // rear camera
-  });
-  video.srcObject = stream;
-  await video.play();
-  speak('Starting');                         // unlocks audio on iOS
-  loop(await cocoSsd.load());
+  try {
+    statusEl.textContent = 'Starting camera...';
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment' }
+    });
+    video.srcObject = stream;
+    await video.play();
+
+    speak('Loading');                       // unlocks audio on iPhone
+    statusEl.textContent = 'Loading detector (can take 10-20 seconds)...';
+    const model = await cocoSsd.load();
+
+    statusEl.textContent = 'Ready';
+    speak('Ready');
+    loop(model);
+  } catch (err) {
+    statusEl.textContent = 'Error: ' + err.message;
+    console.error(err);
+  }
 };
 </script>
 </body>
