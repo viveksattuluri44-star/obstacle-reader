@@ -1,126 +1,341 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Obstacle Reader</title>
 <style>
-  body { font-family: sans-serif; margin: 0; padding: 8px; }
-  button { font-size: 20px; padding: 12px 24px; margin-right: 8px; }
-  #status, #said { font-size: 18px; margin: 10px 0; }
-  #said { color: #555; }
-  #wrap { position: relative; width: 100%; }
-  #cam { width: 100%; display: block; }
-  #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+  :root {
+    --bg: #111111;
+    --panel: #1c1c1c;
+    --line: #333333;
+    --text: #f2f2f2;
+    --muted: #9a9a9a;
+    --accent: #ffb000;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    max-width: 640px; margin: 0 auto; padding: 14px;
+  }
+  h1 { font-size: 15px; letter-spacing: 0.08em; text-transform: uppercase;
+       color: var(--muted); font-weight: 600; margin: 4px 0 12px; }
+
+  #wrap { position: relative; width: 100%; background: #000;
+          border: 1px solid var(--line); aspect-ratio: 4 / 3; overflow: hidden; }
+  #cam, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #idle { position: absolute; inset: 0; display: flex; align-items: center;
+          justify-content: center; color: var(--muted); font-size: 15px; }
+
+  #status { margin: 12px 0 2px; font-size: 20px; font-weight: 600; min-height: 28px; }
+  #said { font-size: 15px; color: var(--muted); min-height: 22px; }
+
+  .row { display: flex; gap: 10px; margin: 14px 0 10px; }
+  button {
+    font: inherit; font-size: 18px; font-weight: 600; padding: 16px 12px;
+    border: 2px solid var(--text); background: transparent; color: var(--text);
+    border-radius: 4px; cursor: pointer; flex: 1;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #111; }
+  button:disabled { opacity: 0.35; cursor: default; }
+  button:focus-visible, select:focus-visible, summary:focus-visible, input:focus-visible {
+    outline: 3px solid var(--accent); outline-offset: 2px;
+  }
+  button.small { font-size: 14px; font-weight: 500; padding: 8px 10px; flex: 0 0 auto;
+                 border-color: var(--line); color: var(--muted); }
+
+  details { border: 1px solid var(--line); background: var(--panel);
+            border-radius: 4px; margin: 6px 0 4px; }
+  summary { padding: 14px; font-size: 16px; font-weight: 600; cursor: pointer; }
+  .fields { padding: 0 14px 14px; }
+  .field { margin-top: 14px; }
+  label { display: flex; justify-content: space-between; font-size: 14px;
+          color: var(--muted); margin-bottom: 6px; }
+  select { width: 100%; padding: 12px; font: inherit; font-size: 16px;
+           background: var(--bg); color: var(--text); border: 1px solid var(--line);
+           border-radius: 4px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  #reset { margin-top: 16px; }
+
+  .foot { display: flex; align-items: center; justify-content: space-between;
+          gap: 10px; border-top: 1px solid var(--line); padding-top: 12px; margin-top: 18px; }
+  .foot .info { font-size: 13px; color: var(--muted); line-height: 1.5; }
 </style>
 </head>
 <body>
-<button id="start">Start</button>
-<button id="stop" disabled>Stop</button>
-<div id="status">Press Start</div>
-<div id="said">Last said: nothing yet</div>
+<h1>Obstacle Reader</h1>
+
 <div id="wrap">
   <video id="cam" autoplay playsinline muted></video>
   <canvas id="overlay"></canvas>
+  <div id="idle">Camera is off</div>
+</div>
+
+<div id="status" role="status" aria-live="off">Press Start</div>
+<div id="said">Last said: nothing yet</div>
+
+<div class="row">
+  <button id="start" class="primary">Start</button>
+  <button id="stop" disabled>Stop</button>
+</div>
+
+<details id="settings">
+  <summary>Voice and settings</summary>
+  <div class="fields">
+    <div class="field">
+      <label for="voiceSel">Voice</label>
+      <select id="voiceSel"></select>
+    </div>
+    <div class="field">
+      <label for="rate">Speed <span id="rateVal"></span></label>
+      <input type="range" id="rate" min="0.5" max="1.5" step="0.05">
+    </div>
+    <div class="field">
+      <label for="pitch">Pitch <span id="pitchVal"></span></label>
+      <input type="range" id="pitch" min="0.5" max="1.5" step="0.1">
+    </div>
+    <div class="field">
+      <label for="conf">Only speak when at least this sure <span id="confVal"></span></label>
+      <input type="range" id="conf" min="50" max="95" step="5">
+    </div>
+    <button id="reset" class="small">Reset settings</button>
+  </div>
+</details>
+
+<div class="foot">
+  <div class="info">
+    <div id="voiceinfo">Voices: checking...</div>
+    <div id="wakeinfo">Screen: normal</div>
+  </div>
+  <button id="test" class="small">Test voice</button>
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
 <script>
-const video = document.getElementById('cam');
-const canvas = document.getElementById('overlay');
-const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
-const saidEl = document.getElementById('said');
-const startBtn = document.getElementById('start');
-const stopBtn = document.getElementById('stop');
+const $ = id => document.getElementById(id);
+const video = $('cam'), canvas = $('overlay'), ctx = canvas.getContext('2d');
+const idleEl = $('idle'), statusEl = $('status'), saidEl = $('said');
+const voiceInfoEl = $('voiceinfo'), wakeEl = $('wakeinfo');
+const startBtn = $('start'), stopBtn = $('stop'), testBtn = $('test'), resetBtn = $('reset');
+const voiceSel = $('voiceSel'), rateEl = $('rate'), pitchEl = $('pitch'), confEl = $('conf');
 
-// ---- Settings you can tweak ----
-const MIN_CONFIDENCE_TO_SHOW = 0.5;    // boxes appear at 50%+
-const MIN_CONFIDENCE_TO_SPEAK = 0.8;   // speech only at 80%+
-const COOLDOWN_MS = 8000;              // same message can repeat after 8 s
-const GAP_MS = 3000;                   // at least 3 s between any two announcements
-const SPEECH_RATE = 0.9;               // 1 = normal, lower = slower
-// --------------------------------
+// ---- Fixed settings you can tweak ----
+const MIN_CONFIDENCE_TO_SHOW = 0.5;   // boxes appear at 50%+
+const GAP_MS = 2500;                  // min time between normal announcements
+const URGENT_GAP_MS = 800;            // urgent objects can speak sooner
+const ABSENT_MS = 3000;               // object must be gone this long to count as "new" again
+// --------------------------------------
 
-let running = false, runId = 0, stream = null, model = null, timer = null;
-let speaking = false, lastAnnounce = 0;
-const lastSpoken = {};
+// ---- Priority classes (edit these lists to change what matters most) ----
+const URGENT = new Set(['car', 'truck', 'bus', 'motorcycle', 'bicycle', 'train', 'boat', 'airplane']);
+const HIGH = new Set(['person', 'dog', 'cat', 'horse', 'cow', 'bear', 'traffic light', 'stop sign']);
+function tier(name) { return URGENT.has(name) ? 1 : HIGH.has(name) ? 2 : 3; }
+// ------------------------------------------------------------------------
 
-const COLORS = ['#e6194b','#3cb44b','#4363d8','#f58231','#911eb4','#008080','#f032e6','#9a6324'];
+// ---------- Saved settings ----------
+const DEFAULTS = { voice: '', rate: 0.95, pitch: 1, conf: 0.8 };
+let settings = { ...DEFAULTS };
+try { Object.assign(settings, JSON.parse(localStorage.getItem('obstacle-settings') || '{}')); } catch (e) {}
+function save() { try { localStorage.setItem('obstacle-settings', JSON.stringify(settings)); } catch (e) {} }
+
+function syncUI() {
+  rateEl.value = settings.rate;
+  pitchEl.value = settings.pitch;
+  confEl.value = Math.round(settings.conf * 100);
+  $('rateVal').textContent = Number(settings.rate).toFixed(2) + 'x';
+  $('pitchVal').textContent = Number(settings.pitch).toFixed(1);
+  $('confVal').textContent = Math.round(settings.conf * 100) + '%';
+}
+
+// ---------- Speech ----------
+let voices = [];
+let speaking = false, currentUtterance = null;
+
+function isEnglish(v) { return v.lang && v.lang.toLowerCase().startsWith('en'); }
+
+function pickVoice() {
+  if (settings.voice) {
+    const chosen = voices.find(v => v.voiceURI === settings.voice);
+    if (chosen) return chosen;
+  }
+  const en = voices.filter(isEnglish);
+  return en.find(v => v.default) || en[0] || voices[0] || null;
+}
+
+function updateVoiceInfo() {
+  const v = pickVoice();
+  voiceInfoEl.textContent = 'Voices: ' + voices.length + (v ? ' / using ' + v.name : ' / none');
+}
+
+function loadVoices() {
+  voices = speechSynthesis.getVoices();
+  const sorted = [...voices].sort((a, b) =>
+    (isEnglish(b) - isEnglish(a)) || a.name.localeCompare(b.name));
+  voiceSel.innerHTML = '';
+  voiceSel.add(new Option('Automatic', ''));
+  sorted.forEach(v => voiceSel.add(new Option(v.name + ' (' + v.lang + ')', v.voiceURI)));
+  voiceSel.value = voices.some(v => v.voiceURI === settings.voice) ? settings.voice : '';
+  updateVoiceInfo();
+}
+
+if ('speechSynthesis' in window) {
+  loadVoices();
+  speechSynthesis.onvoiceschanged = loadVoices;   // some phones load voices late
+} else {
+  voiceInfoEl.textContent = 'Speech not supported in this browser';
+}
+
+function speak(text, force = false) {
+  if (!('speechSynthesis' in window)) return false;
+  if (speaking && !force) return false;
+  if (force && speechSynthesis.speaking) speechSynthesis.cancel();
+
+  const u = new SpeechSynthesisUtterance(text);
+  const v = pickVoice();
+  if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = 'en-US'; }
+  u.volume = 1;
+  u.rate = settings.rate;
+  u.pitch = settings.pitch;
+
+  const done = () => { if (currentUtterance === u) speaking = false; };
+  u.onend = done;
+  u.onerror = (e) => {
+    done();
+    if (e.error !== 'interrupted' && e.error !== 'canceled') {
+      saidEl.textContent = 'Speech error: ' + e.error;
+    }
+  };
+
+  currentUtterance = u;           // also keeps it from being garbage-collected
+  speaking = true;
+  setTimeout(done, 5000);         // safety: never stay stuck
+  speechSynthesis.resume();
+  speechSynthesis.speak(u);
+  saidEl.textContent = 'Last said: ' + text;
+  return true;
+}
+
+// ---------- Keep screen awake ----------
+let wakeLock = null;
+async function getWakeLock() {
+  if (!('wakeLock' in navigator)) {
+    wakeEl.textContent = 'Screen: may sleep (not supported here)';
+    return;
+  }
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeEl.textContent = 'Screen: staying on';
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch (err) {
+    wakeEl.textContent = 'Screen: may sleep (' + err.name + ')';
+  }
+}
+function releaseWakeLock() {
+  if (wakeLock) { wakeLock.release(); wakeLock = null; }
+  wakeEl.textContent = 'Screen: normal';
+}
+// The browser drops the lock when you leave the page, so grab it again on return
+document.addEventListener('visibilitychange', () => {
+  if (running && document.visibilityState === 'visible' && !wakeLock) getWakeLock();
+});
+
+// ---------- Settings controls ----------
+voiceSel.onchange = () => { settings.voice = voiceSel.value; save(); updateVoiceInfo(); speak('person', true); };
+rateEl.oninput = () => { settings.rate = parseFloat(rateEl.value); syncUI(); };
+rateEl.onchange = () => { save(); speak('person', true); };
+pitchEl.oninput = () => { settings.pitch = parseFloat(pitchEl.value); syncUI(); };
+pitchEl.onchange = () => { save(); speak('person', true); };
+confEl.oninput = () => { settings.conf = parseInt(confEl.value, 10) / 100; syncUI(); };
+confEl.onchange = save;
+resetBtn.onclick = () => {
+  settings = { ...DEFAULTS };
+  save(); syncUI(); loadVoices();
+};
+testBtn.onclick = () => speak('person', true);
+syncUI();
+
+// ---------- Drawing ----------
+const COLORS = ['#ff5a4f','#4fd16b','#4aa3ff','#ffb000','#c77dff','#2ec4b6','#ff7eb6','#d9a066'];
 function colorFor(label) {
   let h = 0;
   for (const c of label) h = (h * 31 + c.charCodeAt(0)) % COLORS.length;
   return COLORS[h];
 }
 
-function speak(text, force = false) {
-  if (!('speechSynthesis' in window)) return false;
-  if (speaking && !force) return false;
-  if (force) speechSynthesis.cancel();
-  speechSynthesis.resume();                 // fixes a "paused" bug on some phones
-  const u = new SpeechSynthesisUtterance(text);
-  u.rate = SPEECH_RATE;
-  u.lang = 'en-US';
-  const done = () => { speaking = false; };
-  u.onend = done;
-  u.onerror = done;
-  speaking = true;
-  setTimeout(done, 5000);                   // safety: never stay stuck
-  speechSynthesis.speak(u);
-  saidEl.textContent = 'Last said: ' + text;
-  return true;
-}
-
-function describe(pred, frameW) {
-  const [x, , w] = pred.bbox;
-  const cx = x + w / 2;
-  const side = cx < frameW / 3 ? 'on your left'
-             : cx > 2 * frameW / 3 ? 'on your right' : 'ahead';
-  return `${pred.class} ${side}`;
-}
-
+// Video uses object-fit: cover, so boxes must be mapped the same way
 function draw(preds) {
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const fontSize = Math.max(16, Math.round(canvas.width / 30));
-  ctx.font = `bold ${fontSize}px sans-serif`;
-  ctx.lineWidth = Math.max(3, Math.round(canvas.width / 200));
+  const cw = canvas.clientWidth, ch = canvas.clientHeight;
+  canvas.width = cw; canvas.height = ch;
+  ctx.clearRect(0, 0, cw, ch);
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const scale = Math.max(cw / vw, ch / vh);
+  const offX = (cw - vw * scale) / 2, offY = (ch - vh * scale) / 2;
 
+  ctx.font = '600 15px system-ui, sans-serif';
+  ctx.lineWidth = 3;
   for (const p of preds) {
-    const [x, y, w, h] = p.bbox;
+    const x = p.bbox[0] * scale + offX, y = p.bbox[1] * scale + offY;
+    const w = p.bbox[2] * scale, h = p.bbox[3] * scale;
     const color = colorFor(p.class);
     ctx.strokeStyle = color;
     ctx.strokeRect(x, y, w, h);
-    const label = `${p.class} ${Math.round(p.score * 100)}%`;
-    const tw = ctx.measureText(label).width + 8;
+
+    const label = p.class + ' ' + Math.round(p.score * 100) + '%';
+    const tw = ctx.measureText(label).width + 10;
+    const ly = y - 22 < 0 ? y : y - 22;
     ctx.fillStyle = color;
-    ctx.fillRect(x, Math.max(0, y - fontSize - 6), tw, fontSize + 6);
-    ctx.fillStyle = 'white';
-    ctx.fillText(label, x + 4, Math.max(fontSize, y - 6));
+    ctx.fillRect(x - 1, ly, tw, 22);
+    ctx.fillStyle = '#111';
+    ctx.fillText(label, x + 4, ly + 16);
   }
 }
+
+// ---------- Detection loop ----------
+let running = false, runId = 0, stream = null, model = null, timer = null;
+let lastAnnounce = 0;
+const announced = {};   // class -> true while it is still "known" to the user
+const lastSeen = {};    // class -> last time it was confidently seen
 
 async function loop(myRun) {
   if (!running || myRun !== runId) return;
   try {
     if (video.videoWidth > 0) {
       const preds = (await model.detect(video)).filter(p => p.score >= MIN_CONFIDENCE_TO_SHOW);
-      if (!running || myRun !== runId) return;   // stopped while detecting
+      if (!running || myRun !== runId) return;
       draw(preds);
 
       statusEl.textContent = preds.length
-        ? 'Detected: ' + preds.map(p => p.class).join(', ')
-        : 'Running... nothing detected';
-
-      const confident = preds
-        .filter(p => p.score >= MIN_CONFIDENCE_TO_SPEAK)
-        .sort((a, b) => (b.bbox[2]*b.bbox[3]) - (a.bbox[2]*a.bbox[3]));
+        ? [...new Set(preds.map(p => p.class))].join(', ')
+        : 'Nothing detected';
 
       const now = Date.now();
-      if (confident.length && now - lastAnnounce > GAP_MS) {
-        const msg = describe(confident[0], video.videoWidth);
-        if (!lastSpoken[msg] || now - lastSpoken[msg] > COOLDOWN_MS) {
-          if (speak(msg)) { lastSpoken[msg] = now; lastAnnounce = now; }
+      const confident = preds.filter(p => p.score >= settings.conf);
+      const seenNow = new Set(confident.map(p => p.class));
+
+      // Remember what is in view; forget things that have been gone a while
+      seenNow.forEach(name => { lastSeen[name] = now; });
+      for (const name of Object.keys(announced)) {
+        if (!seenNow.has(name) && now - (lastSeen[name] || 0) > ABSENT_MS) delete announced[name];
+      }
+
+      // New = in view but not yet announced. Urgent first, then bigger boxes first.
+      const fresh = confident
+        .filter(p => !announced[p.class])
+        .sort((a, b) =>
+          (tier(a.class) - tier(b.class)) ||
+          (b.bbox[2] * b.bbox[3]) - (a.bbox[2] * a.bbox[3]));
+
+      if (fresh.length) {
+        const top = fresh[0];
+        const urgent = tier(top.class) === 1;
+        const gap = urgent ? URGENT_GAP_MS : GAP_MS;
+        if (now - lastAnnounce > gap) {
+          if (speak(top.class, urgent)) {      // urgent objects may interrupt speech
+            announced[top.class] = true;
+            lastAnnounce = now;
+          }
         }
       }
     }
@@ -131,8 +346,10 @@ async function loop(myRun) {
   timer = setTimeout(() => loop(myRun), 250);
 }
 
+// ---------- Start / Stop ----------
 startBtn.onclick = async () => {
-  speak('Starting', true);          // must happen right inside the tap to unlock audio
+  speak('Starting', true);      // inside the tap, so the phone allows audio
+  getWakeLock();
   running = true;
   const myRun = ++runId;
   startBtn.disabled = true;
@@ -146,9 +363,10 @@ startBtn.onclick = async () => {
     stream = s;
     video.srcObject = stream;
     await video.play();
+    idleEl.style.display = 'none';
 
     if (!model) {
-      statusEl.textContent = 'Loading detector (can take 10-20 seconds)...';
+      statusEl.textContent = 'Loading detector, 10-20 seconds...';
       model = await cocoSsd.load();
     }
     if (myRun !== runId) return;
@@ -171,15 +389,18 @@ function stopAll() {
   stream = null;
   video.srcObject = null;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
+  idleEl.style.display = 'flex';
   speechSynthesis.cancel();
   speaking = false;
+  for (const k of Object.keys(announced)) delete announced[k];
+  releaseWakeLock();
   startBtn.disabled = false;
   stopBtn.disabled = true;
 }
 
 stopBtn.onclick = () => {
   stopAll();
-  statusEl.textContent = 'Stopped. Press Start to resume.';
+  statusEl.textContent = 'Stopped';
 };
 </script>
 </body>
