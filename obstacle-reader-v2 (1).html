@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Obstacle Reader</title>
+<style>
+:root{--bg:#111;--panel:#1c1c1c;--line:#333;--text:#f2f2f2;--muted:#9a9a9a;--accent:#ffb000}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;max-width:640px;margin:0 auto;padding:12px}
+.zones{display:flex;gap:10px}
+.big{font:inherit;font-weight:700;border:2px solid var(--text);background:transparent;color:var(--text);border-radius:4px}
+.zones .big{flex:1;height:22vh;min-height:120px;font-size:28px}
+#start{background:var(--accent);border-color:var(--accent);color:#111}
+#say{display:block;width:100%;margin-top:12px;height:14vh;min-height:90px;font-size:24px}
+button:disabled{opacity:.35}
+button:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+#wrap{position:relative;width:100%;margin-top:12px;background:#000;border:1px solid var(--line);aspect-ratio:4/3;overflow:hidden}
+#cam,#overlay{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#idle{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--muted)}
+#status{margin:12px 0 2px;font-size:20px;font-weight:600;min-height:28px}
+.hint{font-size:15px;color:var(--muted);min-height:22px;overflow-wrap:anywhere}
+details{border:1px solid var(--line);background:var(--panel);border-radius:4px;margin:12px 0}
+summary{padding:14px;font-size:16px;font-weight:600;cursor:pointer}
+.fields{padding:0 14px 14px}
+.field{margin-top:14px}
+label{display:flex;justify-content:space-between;font-size:14px;color:var(--muted);margin-bottom:6px}
+label.check{justify-content:flex-start;gap:10px;align-items:center;font-size:16px;color:var(--text)}
+input[type=range]{width:100%;accent-color:var(--accent)}
+.small{font:inherit;font-size:14px;padding:8px 10px;border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:4px}
+.foot{display:flex;justify-content:space-between;align-items:center;gap:10px;border-top:1px solid var(--line);padding-top:12px;font-size:13px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="zones">
+  <button id="start" class="big">Start</button>
+  <button id="stop" class="big" disabled>Stop</button>
+</div>
+<div id="wrap">
+  <video id="cam" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <div id="idle">Camera is off</div>
+</div>
+<button id="say" class="big">Say everything</button>
+<div id="status" role="status">Press Start</div>
+<div id="said" class="hint">Last said: nothing yet</div>
+<div id="textline" class="hint">Text: off</div>
+
+<details>
+  <summary>Settings</summary>
+  <div class="fields">
+    <div class="field"><label for="rate">Speed <span id="rateVal"></span></label>
+      <input type="range" id="rate" min="0.5" max="1.5" step="0.05"></div>
+    <div class="field"><label for="pitch">Pitch <span id="pitchVal"></span></label>
+      <input type="range" id="pitch" min="0.5" max="1.5" step="0.1"></div>
+    <div class="field"><label for="conf">Only speak when at least this sure <span id="confVal"></span></label>
+      <input type="range" id="conf" min="50" max="95" step="5"></div>
+    <div class="field"><label class="check"><input type="checkbox" id="ocrOn"> Read text aloud automatically</label></div>
+    <button id="reset" class="small field">Reset settings</button>
+  </div>
+</details>
+
+<div class="foot">
+  <div><div id="voiceinfo">Voice: checking...</div><div id="wakeinfo">Screen: normal</div></div>
+  <button id="test" class="small">Test voice</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('cam'), canvas = $('overlay'), ctx = canvas.getContext('2d');
+const idleEl = $('idle'), statusEl = $('status'), saidEl = $('said'), textEl = $('textline');
+const voiceInfoEl = $('voiceinfo'), wakeEl = $('wakeinfo');
+const startBtn = $('start'), stopBtn = $('stop');
+const rateEl = $('rate'), pitchEl = $('pitch'), confEl = $('conf'), ocrEl = $('ocrOn');
+
+// ---- Fixed settings you can tweak ----
+const MIN_SHOW = 0.5;      // boxes appear at 50%+
+const FLOOR = 0.25;        // "Say everything" includes anything above 25%
+const GAP_MS = 2500, URGENT_GAP_MS = 800, ABSENT_MS = 3000;
+const OCR_PAUSE_MS = 700;  // rest between text scans
+const TEXT_REPEAT_MS = 30000;
+// --------------------------------------
+
+const URGENT = new Set(['car','truck','bus','motorcycle','bicycle','train','boat','airplane']);
+const HIGH = new Set(['person','dog','cat','horse','cow','bear','traffic light','stop sign']);
+const tier = n => URGENT.has(n) ? 1 : HIGH.has(n) ? 2 : 3;
+
+// ---------- Saved settings ----------
+const DEFAULTS = { rate: 0.95, pitch: 1, conf: 0.8, ocr: true };
+let settings = { ...DEFAULTS };
+try { Object.assign(settings, JSON.parse(localStorage.getItem('obstacle-settings') || '{}')); } catch (e) {}
+const save = () => { try { localStorage.setItem('obstacle-settings', JSON.stringify(settings)); } catch (e) {} };
+function syncUI() {
+  rateEl.value = settings.rate; pitchEl.value = settings.pitch;
+  confEl.value = Math.round(settings.conf * 100); ocrEl.checked = settings.ocr;
+  $('rateVal').textContent = Number(settings.rate).toFixed(2) + 'x';
+  $('pitchVal').textContent = Number(settings.pitch).toFixed(1);
+  $('confVal').textContent = Math.round(settings.conf * 100) + '%';
+}
+
+// ---------- Speech ----------
+let voices = [], speaking = false, cur = null;
+const isEn = v => v.lang && v.lang.toLowerCase().startsWith('en');
+function pickVoice() {
+  const en = voices.filter(isEn);
+  return en.find(v => v.default) || en[0] || voices[0] || null;
+}
+function loadVoices() {
+  voices = speechSynthesis.getVoices();
+  const v = pickVoice();
+  voiceInfoEl.textContent = 'Voice: ' + (v ? v.name : 'none');
+}
+if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+else voiceInfoEl.textContent = 'Speech not supported in this browser';
+
+function speak(text, force = false, cb) {
+  if (!('speechSynthesis' in window)) return false;
+  if (speaking && !force) return false;
+  if (force && speechSynthesis.speaking) speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text), v = pickVoice();
+  if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'en-US';
+  u.volume = 1; u.rate = settings.rate; u.pitch = settings.pitch;
+  const done = () => { if (cur === u) speaking = false; };
+  u.onend = () => { done(); if (cb) cb(); };
+  u.onerror = e => {
+    done();
+    if (e.error === 'interrupted' || e.error === 'canceled') return;
+    saidEl.textContent = 'Speech error: ' + e.error;
+    if (cb) cb();
+  };
+  cur = u; speaking = true;
+  setTimeout(done, 4000 + text.length * 90);
+  speechSynthesis.resume();
+  speechSynthesis.speak(u);
+  saidEl.textContent = 'Last said: ' + text;
+  return true;
+}
+
+// ---------- Keep screen awake ----------
+let wakeLock = null;
+async function getWakeLock() {
+  if (!('wakeLock' in navigator)) { wakeEl.textContent = 'Screen: may sleep (not supported)'; return; }
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeEl.textContent = 'Screen: staying on';
+    wakeLock.addEventListener('release', () => { wakeLock = null; });
+  } catch (err) { wakeEl.textContent = 'Screen: may sleep (' + err.name + ')'; }
+}
+function releaseWakeLock() { if (wakeLock) { wakeLock.release(); wakeLock = null; } wakeEl.textContent = 'Screen: normal'; }
+document.addEventListener('visibilitychange', () => {
+  if (running && document.visibilityState === 'visible' && !wakeLock) getWakeLock();
+});
+
+// ---------- Settings controls ----------
+rateEl.oninput = () => { settings.rate = parseFloat(rateEl.value); syncUI(); };
+rateEl.onchange = () => { save(); speak('person', true); };
+pitchEl.oninput = () => { settings.pitch = parseFloat(pitchEl.value); syncUI(); };
+pitchEl.onchange = () => { save(); speak('person', true); };
+confEl.oninput = () => { settings.conf = parseInt(confEl.value, 10) / 100; syncUI(); };
+confEl.onchange = save;
+ocrEl.onchange = () => { settings.ocr = ocrEl.checked; save(); if (!settings.ocr) textEl.textContent = 'Text: off'; };
+$('reset').onclick = () => { settings = { ...DEFAULTS }; save(); syncUI(); };
+$('test').onclick = () => speak('person', true);
+syncUI();
+
+// ---------- Drawing (boxes mapped for object-fit: cover) ----------
+const COLORS = ['#ff5a4f','#4fd16b','#4aa3ff','#ffb000','#c77dff','#2ec4b6','#ff7eb6','#d9a066'];
+function colorFor(label) { let h = 0; for (const c of label) h = (h * 31 + c.charCodeAt(0)) % COLORS.length; return COLORS[h]; }
+function draw(preds) {
+  const cw = canvas.clientWidth, ch = canvas.clientHeight;
+  canvas.width = cw; canvas.height = ch; ctx.clearRect(0, 0, cw, ch);
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const sc = Math.max(cw / vw, ch / vh), ox = (cw - vw * sc) / 2, oy = (ch - vh * sc) / 2;
+  ctx.font = '600 15px system-ui, sans-serif'; ctx.lineWidth = 3;
+  for (const p of preds) {
+    const x = p.bbox[0] * sc + ox, y = p.bbox[1] * sc + oy, w = p.bbox[2] * sc, h = p.bbox[3] * sc;
+    const color = colorFor(p.class);
+    ctx.strokeStyle = color; ctx.strokeRect(x, y, w, h);
+    const label = p.class + ' ' + Math.round(p.score * 100) + '%';
+    const tw = ctx.measureText(label).width + 10, ly = y - 22 < 0 ? y : y - 22;
+    ctx.fillStyle = color; ctx.fillRect(x - 1, ly, tw, 22);
+    ctx.fillStyle = '#111'; ctx.fillText(label, x + 4, ly + 16);
+  }
+}
+
+// ---------- Building a spoken sentence ----------
+const NUM = ['zero','one','two','three','four','five','six','seven','eight','nine','ten'];
+const IRR = { person: 'people', mouse: 'mice', knife: 'knives', sheep: 'sheep', scissors: 'scissors', skis: 'skis' };
+const plural = c => IRR[c] || (/(s|ch|sh|x)$/.test(c) ? c + 'es' : c + 's');
+const phrase = (n, c) => n === 1 ? (/^[aeiou]/.test(c) ? 'an ' : 'a ') + c : (n <= 10 ? NUM[n] : n) + ' ' + plural(c);
+const join = a => a.length < 3 ? a.join(' and ') : a.slice(0, -1).join(', ') + ', and ' + a[a.length - 1];
+
+const SURFACES = new Set(['dining table','couch','bed','bench']);
+const SMALL = new Set(['bottle','wine glass','cup','fork','knife','spoon','bowl','banana','apple','sandwich','orange','broccoli','carrot','hot dog','pizza','donut','cake','laptop','keyboard','mouse','remote','cell phone','book','vase','scissors','teddy bear','potted plant','clock','toothbrush','handbag','backpack','cat','dog']);
+const inside = (p, s) => {
+  const cx = p.bbox[0] + p.bbox[2] / 2, cy = p.bbox[1] + p.bbox[3] / 2;
+  return cx > s.bbox[0] && cx < s.bbox[0] + s.bbox[2] && cy > s.bbox[1] && cy < s.bbox[1] + s.bbox[3];
+};
+function countPhrases(list) {
+  const counts = {};
+  list.forEach(p => counts[p.class] = (counts[p.class] || 0) + 1);
+  return Object.entries(counts).sort((a, b) => tier(a[0]) - tier(b[0]) || b[1] - a[1]).map(([c, n]) => phrase(n, c));
+}
+function sentence(preds) {
+  if (!preds.length) return 'I do not see anything right now.';
+  const used = new Set(), parts = [];
+  preds.filter(p => SURFACES.has(p.class)).forEach(s => {
+    used.add(s);
+    const on = preds.filter(p => !used.has(p) && SMALL.has(p.class) && inside(p, s));
+    on.forEach(p => used.add(p));
+    parts.push(on.length ? phrase(1, s.class) + ' with ' + join(countPhrases(on)) + ' on it' : phrase(1, s.class));
+  });
+  parts.push(...countPhrases(preds.filter(p => !used.has(p))));
+  const shown = parts.length > 8 ? [...parts.slice(0, 8), 'a few other things'] : parts;
+  return shown.length === 1 && /^an? /.test(shown[0]) && !/ with /.test(shown[0])
+    ? 'There is ' + shown[0] + '.' : 'I can see ' + join(shown) + '.';
+}
+
+// ---------- Reading text (OCR) ----------
+let ocrWorker = null, ocrLoading = null, ocrJobs = 0, ocrChain = Promise.resolve(), ocrTimer = null;
+let prevWords = new Set();
+const textSeen = {}, grab = document.createElement('canvas');
+
+function getOcr() {
+  if (ocrWorker) return Promise.resolve(ocrWorker);
+  if (ocrLoading) return ocrLoading;
+  ocrLoading = (async () => {
+    if (typeof Tesseract === 'undefined') throw new Error('text engine did not load, check your connection');
+    textEl.textContent = 'Text: loading engine...';
+    const w = await Tesseract.createWorker('eng', 1, {
+      logger: m => { if (!ocrWorker && m.status) textEl.textContent = 'Text: ' + m.status + ' ' + Math.round((m.progress || 0) * 100) + '%'; }
+    });
+    try { await w.setParameters({ tessedit_pageseg_mode: '11' }); } catch (e) { console.warn(e); }  // sparse text: good for signs
+    ocrWorker = w;
+    textEl.textContent = 'Text: ready';
+    return w;
+  })();
+  ocrLoading.catch(() => { ocrLoading = null; });
+  return ocrLoading;
+}
+
+function cleanWords(data) {
+  let raw = data.words && data.words.length
+    ? data.words.filter(w => w.confidence >= 60).map(w => w.text)
+    : (data.text || '').split(/\s+/);
+  return raw
+    .map(w => w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, ''))
+    .filter(w => /^[A-Za-z0-9'-]+$/.test(w) && ((/[A-Za-z]{3,}/.test(w) && /[aeiouy]/i.test(w)) || /^\d{2,}$/.test(w)));
+}
+
+async function readFrame() {
+  if (!video.videoWidth) return [];
+  const w = await getOcr();
+  const s = Math.min(1, 1280 / video.videoWidth);
+  grab.width = Math.round(video.videoWidth * s); grab.height = Math.round(video.videoHeight * s);
+  const g = grab.getContext('2d');
+  g.filter = 'grayscale(1) contrast(1.6)';       // ignored by browsers without support
+  g.drawImage(video, 0, 0, grab.width, grab.height);
+  const { data } = await w.recognize(grab);
+  return cleanWords(data);
+}
+function ocrJob() {
+  ocrJobs++;
+  const p = ocrChain.then(readFrame);
+  ocrChain = p.catch(() => {}).then(() => { ocrJobs--; });
+  return p;
+}
+
+async function ocrTick(my) {
+  if (!running || my !== runId) return;
+  if (settings.ocr && ocrJobs === 0) {
+    try { const words = await ocrJob(); if (running && my === runId) handleScan(words); }
+    catch (e) { textEl.textContent = 'Text error: ' + (e.message || e); console.error(e); }
+  }
+  ocrTimer = setTimeout(() => ocrTick(my), OCR_PAUSE_MS);
+}
+
+function handleScan(words) {
+  const now = Date.now();
+  textEl.textContent = words.length ? 'Text seen: ' + words.join(' ').slice(0, 90) : 'Text: scanning, nothing readable yet';
+  const confirmed = words.filter(w => prevWords.has(w.toLowerCase()));      // must appear in two scans in a row
+  prevWords = new Set(words.map(w => w.toLowerCase()));
+  const fresh = [...new Set(confirmed)].filter(w => !textSeen[w.toLowerCase()] || now - textSeen[w.toLowerCase()] > TEXT_REPEAT_MS);
+  if (!fresh.length || speaking) return;
+  if (speak('Text: ' + fresh.join(' ').slice(0, 200))) fresh.forEach(w => textSeen[w.toLowerCase()] = now);
+}
+
+// ---------- Say everything button ----------
+let lastPreds = [];
+$('say').onclick = () => {
+  if (!running) { speak('Press start first', true); return; }
+  const textP = ocrJob().catch(e => { textEl.textContent = 'Text error: ' + (e.message || e); return null; });
+  speak(sentence(lastPreds), true, async () => {
+    const words = await textP;
+    if (words === null) return;
+    speak(words.length ? 'The text I can read says: ' + [...new Set(words)].join(' ').slice(0, 250)
+                       : 'I do not see any readable text.', true);
+  });
+};
+
+// ---------- Detection loop ----------
+let running = false, runId = 0, stream = null, model = null, timer = null, lastAnnounce = 0;
+const announced = {}, lastSeen = {};
+
+async function loop(my) {
+  if (!running || my !== runId) return;
+  try {
+    if (video.videoWidth > 0) {
+      const all = await model.detect(video, 20, FLOOR);
+      if (!running || my !== runId) return;
+      lastPreds = all;
+      const preds = all.filter(p => p.score >= MIN_SHOW);
+      draw(preds);
+      statusEl.textContent = preds.length ? [...new Set(preds.map(p => p.class))].join(', ') : 'Nothing detected';
+
+      const now = Date.now();
+      const sure = preds.filter(p => p.score >= settings.conf);
+      const seenNow = new Set(sure.map(p => p.class));
+      seenNow.forEach(n => { lastSeen[n] = now; });
+      for (const n of Object.keys(announced)) {
+        if (!seenNow.has(n) && now - (lastSeen[n] || 0) > ABSENT_MS) delete announced[n];
+      }
+      const fresh = sure.filter(p => !announced[p.class])
+        .sort((a, b) => tier(a.class) - tier(b.class) || b.bbox[2] * b.bbox[3] - a.bbox[2] * a.bbox[3]);
+      if (fresh.length) {
+        const top = fresh[0], urgent = tier(top.class) === 1;
+        if (now - lastAnnounce > (urgent ? URGENT_GAP_MS : GAP_MS) && speak(top.class, urgent)) {
+          announced[top.class] = true; lastAnnounce = now;
+        }
+      }
+    }
+  } catch (err) { statusEl.textContent = 'Error: ' + err.message; console.error(err); }
+  timer = setTimeout(() => loop(my), 250);
+}
+
+// ---------- Start / Stop ----------
+startBtn.onclick = async () => {
+  speak('Starting', true);
+  getWakeLock();
+  running = true;
+  const my = ++runId;
+  startBtn.disabled = true; stopBtn.disabled = false;
+  try {
+    statusEl.textContent = 'Starting camera...';
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    if (my !== runId) { s.getTracks().forEach(t => t.stop()); return; }
+    stream = s; video.srcObject = s; await video.play();
+    idleEl.style.display = 'none';
+    if (settings.ocr) getOcr().catch(e => { textEl.textContent = 'Text error: ' + (e.message || e); });
+    if (!model) { statusEl.textContent = 'Loading detector, 10-20 seconds...'; model = await cocoSsd.load(); }
+    if (my !== runId) return;
+    statusEl.textContent = 'Ready';
+    speak('Ready', true);
+    loop(my);
+    ocrTick(my);
+  } catch (err) {
+    statusEl.textContent = 'Error: ' + err.message; console.error(err); stopAll();
+  }
+};
+
+function stopAll() {
+  running = false; runId++;
+  clearTimeout(timer); clearTimeout(ocrTimer);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; video.srcObject = null;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  idleEl.style.display = 'flex';
+  speechSynthesis.cancel(); speaking = false;
+  prevWords = new Set();
+  for (const k of Object.keys(announced)) delete announced[k];
+  releaseWakeLock();
+  startBtn.disabled = false; stopBtn.disabled = true;
+}
+stopBtn.onclick = () => { stopAll(); statusEl.textContent = 'Stopped'; };
+</script>
+</body>
+</html>
