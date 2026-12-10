@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Obstacle Reader Pro</title>
+<style>
+:root{--bg:#111;--panel:#1c1c1c;--line:#333;--text:#f2f2f2;--muted:#9a9a9a;--accent:#ffb000;--on:#111}
+[data-theme=light]{--bg:#f4f4f0;--panel:#fff;--line:#c9c9c2;--text:#161616;--muted:#555}
+[data-theme=contrast]{--bg:#000;--panel:#000;--line:#fff;--text:#fff;--muted:#e0e0e0}
+*{box-sizing:border-box}
+html{font-size:calc(16px*var(--s,1))}
+html,body{margin:0;background:var(--bg);color:var(--text);touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;max-width:40rem;margin:0 auto;padding:.75rem}
+.zones{display:flex;gap:.6rem}.zones.swap{flex-direction:row-reverse}
+.big{font:inherit;font-weight:700;border:2px solid var(--text);background:transparent;color:var(--text);border-radius:.3rem}
+.zones .big{flex:1;height:22vh;min-height:7.5rem;font-size:1.75rem}
+#start{background:var(--accent);border-color:var(--accent);color:var(--on)}
+#say{display:block;width:100%;margin-top:.75rem;height:14vh;min-height:5.5rem;font-size:1.5rem}
+.row{display:flex;gap:.5rem;margin-top:.6rem}
+.row button{flex:1;padding:.9rem .3rem;font:inherit;font-size:1rem;font-weight:600;border:2px solid var(--line);background:var(--panel);color:var(--text);border-radius:.3rem}
+.row button.on{border-color:var(--accent);color:var(--accent)}
+button:disabled{opacity:.35}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+#wrap{position:relative;width:100%;margin-top:.75rem;background:#000;border:1px solid var(--line);aspect-ratio:4/3;overflow:hidden}
+#wrap.hide{position:absolute;left:-9999px;width:20rem;margin:0}
+#cam,#overlay{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#idle{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#9a9a9a}
+#status{margin:.75rem 0 .1rem;font-size:1.25rem;font-weight:600;min-height:1.8rem}
+.hint{font-size:.95rem;color:var(--muted);min-height:1.4rem;overflow-wrap:anywhere}
+details{border:1px solid var(--line);background:var(--panel);border-radius:.3rem;margin:.75rem 0}
+summary{padding:.9rem;font-size:1rem;font-weight:600;cursor:pointer}
+.fields{padding:0 .9rem .9rem}
+h3{margin:1.3rem 0 0;font-size:.8rem;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+.field{margin-top:.8rem}
+label{display:block;font-size:.9rem;color:var(--muted);margin-bottom:.35rem}
+label.check{display:flex;gap:.6rem;align-items:center;font-size:1rem;color:var(--text);margin:0}
+input[type=range]{width:100%;accent-color:var(--accent)}
+input[type=text],select{width:100%;padding:.7rem;font:inherit;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:.3rem;-webkit-user-select:text;user-select:text}
+input[type=color]{width:100%;height:2.6rem;border:1px solid var(--line);background:var(--bg)}
+input[type=checkbox]{width:1.3rem;height:1.3rem;accent-color:var(--accent)}
+.small{font:inherit;font-size:.9rem;padding:.55rem .7rem;border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:.3rem}
+.foot{display:flex;justify-content:space-between;align-items:center;gap:.6rem;border-top:1px solid var(--line);padding-top:.75rem;font-size:.8rem;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="zones" id="zones">
+  <button id="start" class="big">Start</button>
+  <button id="stop" class="big" disabled>Stop</button>
+</div>
+<div id="wrap">
+  <video id="cam" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <div id="idle">Camera is off</div>
+</div>
+<button id="say" class="big">Say everything</button>
+<div class="row">
+  <button id="again">Repeat</button>
+  <button id="snooze">Quiet 1 min</button>
+  <button id="readtext">Read text</button>
+  <button id="torch" hidden>Light</button>
+</div>
+<div id="status" role="status">Press Start</div>
+<div id="said" class="hint">Last said: nothing yet</div>
+<div id="textline" class="hint">Text: off</div>
+
+<details>
+  <summary>Settings</summary>
+  <div class="fields" id="fields"></div>
+  <div class="fields"><button id="reset" class="small">Reset all settings</button></div>
+</details>
+<div class="foot">
+  <div><div id="voiceinfo">Voice: checking...</div><div id="wakeinfo">Screen: normal</div></div>
+  <button id="test" class="small">Test voice</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('cam'), canvas = $('overlay'), ctx = canvas.getContext('2d');
+const idleEl = $('idle'), statusEl = $('status'), saidEl = $('said'), textEl = $('textline');
+const startBtn = $('start'), stopBtn = $('stop'), torchBtn = $('torch'), snoozeBtn = $('snooze');
+
+const MIN_SHOW = 0.5, FLOOR = 0.25, GAP_MS = 2500, URGENT_GAP_MS = 800, ABSENT_MS = 3000;
+const OCR_PAUSE_MS = 700, TEXT_REPEAT_MS = 30000;
+const URGENT = new Set(['car','truck','bus','motorcycle','bicycle','train','boat','airplane']);
+const HIGH = new Set(['person','dog','cat','horse','cow','bear','traffic light','stop sign']);
+const tier = n => URGENT.has(n) ? 1 : HIGH.has(n) ? 2 : 3;
+
+// ---------- Settings (the menu is built from this list) ----------
+const SCHEMA = [
+ ['Voice', [
+  ['rate','Speed','range',0.5,1.5,0.05,0.95],
+  ['pitch','Pitch','range',0.5,1.5,0.1,1],
+  ['volume','Volume','range',0.2,1,0.1,1]]],
+ ['Announcements', [
+  ['mode','What to announce','select',[['all','Everything'],['important','People, animals, vehicles'],['urgent','Vehicles only']],'all'],
+  ['conf','Only speak when this sure (%)','range',50,95,5,80],
+  ['repeat','Repeat things that stay in view, seconds (0 = never)','range',0,60,5,0],
+  ['dir','Say direction (left, ahead, right)','check',false],
+  ['dist','Say distance (close, far)','check',false],
+  ['approach','Warn when something is getting closer','check',true],
+  ['haptic','Vibrate on warnings (Android)','check',true],
+  ['ignore','Never announce these (comma separated)','text','']]],
+ ['Text', [['ocr','Read text aloud automatically','check',true]]],
+ ['Camera', [
+  ['facing','Camera (applies on next Start)','select',[['environment','Back'],['user','Front']],'environment'],
+  ['quality','Detection quality (applies on next Start)','select',[['mobilenet_v2','Best, slower'],['lite_mobilenet_v2','Fast']],'mobilenet_v2'],
+  ['pause','Detection speed','select',[['120','Fast'],['250','Balanced'],['600','Battery saver']],'250'],
+  ['showCam','Show camera picture','check',true],
+  ['boxes','Draw boxes','check',true],
+  ['labels','Show labels on boxes','check',true]]],
+ ['Look', [
+  ['theme','Theme','select',[['dark','Dark'],['light','Light'],['contrast','High contrast']],'dark'],
+  ['accent','Accent color','color','#ffb000'],
+  ['size','Text size','range',0.8,1.6,0.1,1],
+  ['swap','Swap Start and Stop sides','check',false]]]
+];
+const DEFAULTS = {};
+SCHEMA.forEach(([, items]) => items.forEach(it => DEFAULTS[it[0]] = it[it.length - 1]));
+let settings = { ...DEFAULTS };
+try { Object.assign(settings, JSON.parse(localStorage.getItem('obstacle-pro') || '{}')); } catch (e) {}
+const save = () => { try { localStorage.setItem('obstacle-pro', JSON.stringify(settings)); } catch (e) {} };
+
+const loaders = [];
+function buildSettings() {
+  const box = $('fields');
+  for (const [title, items] of SCHEMA) {
+    const h = document.createElement('h3'); h.textContent = title; box.append(h);
+    for (const it of items) {
+      const [k, label, type] = it, row = document.createElement('div');
+      row.className = 'field';
+      const el = document.createElement(type === 'select' ? 'select' : 'input');
+      el.id = 's_' + k;
+      if (type === 'select') it[3].forEach(([v, t]) => el.add(new Option(t, v)));
+      else { el.type = type; if (type === 'range') { el.min = it[3]; el.max = it[4]; el.step = it[5]; } }
+      const val = document.createElement('span'), lab = document.createElement('label');
+      if (type === 'check') { lab.className = 'check'; lab.append(el, ' ' + label); row.append(lab); }
+      else { lab.htmlFor = el.id; lab.append(label + ' ', val); row.append(lab, el); }
+      const show = () => { val.textContent = type === 'range' ? '(' + settings[k] + ')' : ''; };
+      const load = () => { if (type === 'check') el.checked = !!settings[k]; else el.value = settings[k]; show(); };
+      el.oninput = () => {
+        settings[k] = type === 'check' ? el.checked : type === 'range' ? parseFloat(el.value) : el.value;
+        show(); save(); applyLook();
+      };
+      if (['rate','pitch','volume'].includes(k)) el.onchange = () => speak('person', true);
+      loaders.push(load); load(); box.append(row);
+    }
+  }
+}
+const onColor = h => { const n = parseInt(h.slice(1), 16); return (0.299 * (n >> 16) + 0.587 * (n >> 8 & 255) + 0.114 * (n & 255)) > 150 ? '#111' : '#fff'; };
+function applyLook() {
+  const r = document.documentElement;
+  r.dataset.theme = settings.theme;
+  r.style.setProperty('--accent', settings.accent);
+  r.style.setProperty('--on', onColor(settings.accent));
+  r.style.setProperty('--s', settings.size);
+  $('zones').classList.toggle('swap', settings.swap);
+  $('wrap').classList.toggle('hide', !settings.showCam);
+}
+$('reset').onclick = () => { settings = { ...DEFAULTS }; loaders.forEach(f => f()); applyLook(); save(); };
+buildSettings(); applyLook();
+
+// ---------- Speech ----------
+let voices = [], speaking = false, cur = null, lastSaid = '', snoozeUntil = 0;
+const isEn = v => v.lang && v.lang.toLowerCase().startsWith('en');
+function pickVoice() { const en = voices.filter(isEn); return en.find(v => v.default) || en[0] || voices[0] || null; }
+function loadVoices() { voices = speechSynthesis.getVoices(); const v = pickVoice(); $('voiceinfo').textContent = 'Voice: ' + (v ? v.name : 'none'); }
+if ('speechSynthesis' in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+else $('voiceinfo').textContent = 'Speech not supported in this browser';
+
+function speak(text, force = false, cb) {
+  if (!('speechSynthesis' in window)) return false;
+  if (speaking && !force) return false;
+  if (force && speechSynthesis.speaking) speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text), v = pickVoice();
+  if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'en-US';
+  u.volume = settings.volume; u.rate = settings.rate; u.pitch = settings.pitch;
+  const done = () => { if (cur === u) speaking = false; };
+  u.onend = () => { done(); if (cb) cb(); };
+  u.onerror = e => {
+    done();
+    if (e.error === 'interrupted' || e.error === 'canceled') return;
+    saidEl.textContent = 'Speech error: ' + e.error;
+    if (cb) cb();
+  };
+  cur = u; speaking = true; lastSaid = text;
+  setTimeout(done, 4000 + text.length * 90);
+  speechSynthesis.resume(); speechSynthesis.speak(u);
+  saidEl.textContent = 'Last said: ' + text;
+  return true;
+}
+const buzz = p => { if (settings.haptic && navigator.vibrate) navigator.vibrate(p); };
+$('test').onclick = () => speak('person', true);
+$('again').onclick = () => speak(lastSaid || 'Nothing said yet', true);
+snoozeBtn.onclick = () => {
+  if (Date.now() < snoozeUntil) { snoozeUntil = 0; snoozeBtn.classList.remove('on'); speak('Alerts back on', true); return; }
+  snoozeUntil = Date.now() + 60000; snoozeBtn.classList.add('on'); speak('Quiet for one minute', true);
+  setTimeout(() => snoozeBtn.classList.remove('on'), 60000);
+};
+
+// ---------- Screen awake + flashlight ----------
+let wakeLock = null, torchOn = false;
+async function getWakeLock() {
+  if (!('wakeLock' in navigator)) { $('wakeinfo').textContent = 'Screen: may sleep (not supported)'; return; }
+  try { wakeLock = await navigator.wakeLock.request('screen'); $('wakeinfo').textContent = 'Screen: staying on';
+    wakeLock.addEventListener('release', () => { wakeLock = null; }); }
+  catch (e) { $('wakeinfo').textContent = 'Screen: may sleep (' + e.name + ')'; }
+}
+function releaseWakeLock() { if (wakeLock) { wakeLock.release(); wakeLock = null; } $('wakeinfo').textContent = 'Screen: normal'; }
+document.addEventListener('visibilitychange', () => { if (running && document.visibilityState === 'visible' && !wakeLock) getWakeLock(); });
+function setupTorch() {
+  const tr = stream && stream.getVideoTracks()[0], caps = tr && tr.getCapabilities ? tr.getCapabilities() : {};
+  torchBtn.hidden = !caps.torch; torchOn = false; torchBtn.classList.remove('on');
+}
+torchBtn.onclick = async () => {
+  torchOn = !torchOn;
+  try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: torchOn }] }); torchBtn.classList.toggle('on', torchOn); }
+  catch (e) { torchOn = false; }
+};
+
+// ---------- Drawing ----------
+const COLORS = ['#ff5a4f','#4fd16b','#4aa3ff','#ffb000','#c77dff','#2ec4b6','#ff7eb6','#d9a066'];
+const colorFor = l => { let h = 0; for (const c of l) h = (h * 31 + c.charCodeAt(0)) % COLORS.length; return COLORS[h]; };
+function draw(preds) {
+  const cw = canvas.clientWidth, ch = canvas.clientHeight;
+  canvas.width = cw; canvas.height = ch; ctx.clearRect(0, 0, cw, ch);
+  if (!settings.boxes) return;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const sc = Math.max(cw / vw, ch / vh), ox = (cw - vw * sc) / 2, oy = (ch - vh * sc) / 2;
+  ctx.font = '600 15px system-ui, sans-serif'; ctx.lineWidth = 3;
+  for (const p of preds) {
+    const x = p.bbox[0] * sc + ox, y = p.bbox[1] * sc + oy, w = p.bbox[2] * sc, h = p.bbox[3] * sc, color = colorFor(p.class);
+    ctx.strokeStyle = color; ctx.strokeRect(x, y, w, h);
+    if (!settings.labels) continue;
+    const label = p.class + ' ' + Math.round(p.score * 100) + '%', tw = ctx.measureText(label).width + 10, ly = y - 22 < 0 ? y : y - 22;
+    ctx.fillStyle = color; ctx.fillRect(x - 1, ly, tw, 22);
+    ctx.fillStyle = '#111'; ctx.fillText(label, x + 4, ly + 16);
+  }
+}
+
+// ---------- Sentences for "Say everything" ----------
+const NUM = ['zero','one','two','three','four','five','six','seven','eight','nine','ten'];
+const IRR = { person: 'people', mouse: 'mice', knife: 'knives', sheep: 'sheep', scissors: 'scissors', skis: 'skis' };
+const plural = c => IRR[c] || (/(s|ch|sh|x)$/.test(c) ? c + 'es' : c + 's');
+const phrase = (n, c) => n === 1 ? (/^[aeiou]/.test(c) ? 'an ' : 'a ') + c : (n <= 10 ? NUM[n] : n) + ' ' + plural(c);
+const join = a => a.length < 3 ? a.join(' and ') : a.slice(0, -1).join(', ') + ', and ' + a[a.length - 1];
+const SURFACES = new Set(['dining table','couch','bed','bench']);
+const SMALL = new Set(['bottle','wine glass','cup','fork','knife','spoon','bowl','banana','apple','sandwich','orange','broccoli','carrot','hot dog','pizza','donut','cake','laptop','keyboard','mouse','remote','cell phone','book','vase','scissors','teddy bear','potted plant','clock','toothbrush','handbag','backpack','cat','dog']);
+const inside = (p, s) => { const cx = p.bbox[0] + p.bbox[2] / 2, cy = p.bbox[1] + p.bbox[3] / 2;
+  return cx > s.bbox[0] && cx < s.bbox[0] + s.bbox[2] && cy > s.bbox[1] && cy < s.bbox[1] + s.bbox[3]; };
+function countPhrases(list) {
+  const c = {}; list.forEach(p => c[p.class] = (c[p.class] || 0) + 1);
+  return Object.entries(c).sort((a, b) => tier(a[0]) - tier(b[0]) || b[1] - a[1]).map(([k, n]) => phrase(n, k));
+}
+function sentence(preds) {
+  if (!preds.length) return 'I do not see anything right now.';
+  const used = new Set(), parts = [];
+  preds.filter(p => SURFACES.has(p.class)).forEach(s => {
+    used.add(s);
+    const on = preds.filter(p => !used.has(p) && SMALL.has(p.class) && inside(p, s));
+    on.forEach(p => used.add(p));
+    parts.push(on.length ? phrase(1, s.class) + ' with ' + join(countPhrases(on)) + ' on it' : phrase(1, s.class));
+  });
+  parts.push(...countPhrases(preds.filter(p => !used.has(p))));
+  const shown = parts.length > 8 ? [...parts.slice(0, 8), 'a few other things'] : parts;
+  return shown.length === 1 && /^an? /.test(shown[0]) && !/ with /.test(shown[0]) ? 'There is ' + shown[0] + '.' : 'I can see ' + join(shown) + '.';
+}
+
+// ---------- Reading text (OCR) ----------
+let ocrWorker = null, ocrLoading = null, ocrJobs = 0, ocrChain = Promise.resolve(), ocrTimer = null, prevWords = new Set();
+const textSeen = {}, grab = document.createElement('canvas');
+function getOcr() {
+  if (ocrWorker) return Promise.resolve(ocrWorker);
+  if (ocrLoading) return ocrLoading;
+  ocrLoading = (async () => {
+    if (typeof Tesseract === 'undefined') throw new Error('text engine did not load, check your connection');
+    textEl.textContent = 'Text: loading engine...';
+    const w = await Tesseract.createWorker('eng', 1, { logger: m => { if (!ocrWorker && m.status) textEl.textContent = 'Text: ' + m.status + ' ' + Math.round((m.progress || 0) * 100) + '%'; } });
+    try { await w.setParameters({ tessedit_pageseg_mode: '11' }); } catch (e) {}
+    ocrWorker = w; textEl.textContent = 'Text: ready'; return w;
+  })();
+  ocrLoading.catch(() => { ocrLoading = null; });
+  return ocrLoading;
+}
+function cleanWords(data) {
+  const raw = data.words && data.words.length ? data.words.filter(w => w.confidence >= 60).map(w => w.text) : (data.text || '').split(/\s+/);
+  return raw.map(w => w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, ''))
+    .filter(w => /^[A-Za-z0-9'-]+$/.test(w) && ((/[A-Za-z]{3,}/.test(w) && /[aeiouy]/i.test(w)) || /^\d{2,}$/.test(w)));
+}
+async function readFrame() {
+  if (!video.videoWidth) return [];
+  const w = await getOcr(), s = Math.min(1, 1600 / video.videoWidth);
+  grab.width = Math.round(video.videoWidth * s); grab.height = Math.round(video.videoHeight * s);
+  const g = grab.getContext('2d'); g.filter = 'grayscale(1) contrast(1.6)';
+  g.drawImage(video, 0, 0, grab.width, grab.height);
+  return cleanWords((await w.recognize(grab)).data);
+}
+function ocrJob() { ocrJobs++; const p = ocrChain.then(readFrame); ocrChain = p.catch(() => {}).then(() => { ocrJobs--; }); return p; }
+async function ocrTick(my) {
+  if (!running || my !== runId) return;
+  if (settings.ocr && ocrJobs === 0) {
+    try { const w = await ocrJob(); if (running && my === runId) handleScan(w); }
+    catch (e) { textEl.textContent = 'Text error: ' + (e.message || e); }
+  }
+  ocrTimer = setTimeout(() => ocrTick(my), OCR_PAUSE_MS);
+}
+function handleScan(words) {
+  const now = Date.now();
+  textEl.textContent = words.length ? 'Text seen: ' + words.join(' ').slice(0, 90) : 'Text: scanning, nothing readable yet';
+  const confirmed = words.filter(w => prevWords.has(w.toLowerCase()));
+  prevWords = new Set(words.map(w => w.toLowerCase()));
+  const fresh = [...new Set(confirmed)].filter(w => !textSeen[w.toLowerCase()] || now - textSeen[w.toLowerCase()] > TEXT_REPEAT_MS);
+  if (!fresh.length || speaking || now < snoozeUntil) return;
+  if (speak('Text: ' + fresh.join(' ').slice(0, 200))) fresh.forEach(w => textSeen[w.toLowerCase()] = now);
+}
+
+// ---------- Buttons: say everything, read text ----------
+let lastPreds = [];
+$('say').onclick = () => {
+  if (!running) { speak('Press start first', true); return; }
+  const textP = ocrJob().catch(e => { textEl.textContent = 'Text error: ' + (e.message || e); return null; });
+  speak(sentence(lastPreds), true, async () => {
+    const w = await textP; if (w === null) return;
+    speak(w.length ? 'The text I can read says: ' + [...new Set(w)].join(' ').slice(0, 250) : 'I do not see any readable text.', true);
+  });
+};
+$('readtext').onclick = async () => {
+  if (!running) { speak('Press start first', true); return; }
+  textEl.textContent = 'Text: reading...';
+  try {
+    const w = await ocrJob();
+    textEl.textContent = w.length ? 'Text seen: ' + w.join(' ').slice(0, 90) : 'Text: nothing readable';
+    speak(w.length ? 'The text says: ' + [...new Set(w)].join(' ').slice(0, 300) : 'I do not see any readable text.', true);
+  } catch (e) { textEl.textContent = 'Text error: ' + (e.message || e); }
+};
+
+// ---------- Detection loop ----------
+let running = false, runId = 0, stream = null, model = null, modelBase = '', timer = null, lastAnnounce = 0, lastWarn = 0;
+const announced = {}, lastSeen = {}, base = {};
+const ignored = () => new Set((settings.ignore || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean));
+const allowed = c => settings.mode === 'all' || (settings.mode === 'important' ? tier(c) <= 2 : tier(c) === 1);
+
+function describe(p) {
+  const W = video.videoWidth, H = video.videoHeight; let t = p.class;
+  if (settings.dir) { const cx = (p.bbox[0] + p.bbox[2] / 2) / W; t += cx < .35 ? ' on your left' : cx > .65 ? ' on your right' : ' ahead'; }
+  if (settings.dist) { const f = p.bbox[2] * p.bbox[3] / (W * H); t += f > .3 ? ', very close' : f > .1 ? ', close' : ', far'; }
+  return t;
+}
+function checkApproach(sure, now, ign) {
+  if (!settings.approach) return;
+  const W = video.videoWidth, H = video.videoHeight, big = {};
+  sure.forEach(p => { const f = p.bbox[2] * p.bbox[3] / (W * H); if (!big[p.class] || f > big[p.class]) big[p.class] = f; });
+  for (const [c, f] of Object.entries(big)) {
+    const prev = base[c];
+    if (!prev || now - prev.t > 1200) {
+      if (prev && now - prev.t < 2500 && f > 0.06 && f / prev.f > 1.4 && tier(c) <= 2 && !ign.has(c) && now - lastWarn > 4000) {
+        lastWarn = now; lastAnnounce = now; speak('Careful, ' + c + ' getting closer', true); buzz([200, 100, 200]);
+      }
+      base[c] = { f, t: now };
+    }
+  }
+}
+
+async function loop(my) {
+  if (!running || my !== runId) return;
+  try {
+    if (video.videoWidth > 0) {
+      const all = await model.detect(video, 20, FLOOR);
+      if (!running || my !== runId) return;
+      lastPreds = all;
+      const preds = all.filter(p => p.score >= MIN_SHOW);
+      draw(preds);
+      statusEl.textContent = preds.length ? [...new Set(preds.map(p => p.class))].join(', ') : 'Nothing detected';
+      const now = Date.now(), ign = ignored(), sure = preds.filter(p => p.score >= settings.conf / 100);
+      checkApproach(sure, now, ign);
+      const seenNow = new Set(sure.map(p => p.class));
+      seenNow.forEach(n => { lastSeen[n] = now; });
+      for (const n in announced) if (!seenNow.has(n) && now - (lastSeen[n] || 0) > ABSENT_MS) delete announced[n];
+      const rep = settings.repeat * 1000;
+      const fresh = sure.filter(p => !ign.has(p.class) && allowed(p.class) && (!announced[p.class] || (rep && now - announced[p.class] > rep)))
+        .sort((a, b) => tier(a.class) - tier(b.class) || b.bbox[2] * b.bbox[3] - a.bbox[2] * a.bbox[3]);
+      if (fresh.length && now > snoozeUntil) {
+        const top = fresh[0], urgent = tier(top.class) === 1;
+        if (now - lastAnnounce > (urgent ? URGENT_GAP_MS : GAP_MS) && speak(describe(top), urgent)) {
+          announced[top.class] = now; lastAnnounce = now; if (urgent) buzz(150);
+        }
+      }
+    }
+  } catch (err) { statusEl.textContent = 'Error: ' + err.message; console.error(err); }
+  timer = setTimeout(() => loop(my), Number(settings.pause));
+}
+
+// ---------- Start / Stop ----------
+startBtn.onclick = async () => {
+  speak('Starting', true); getWakeLock();
+  running = true; const my = ++runId;
+  startBtn.disabled = true; stopBtn.disabled = false;
+  try {
+    statusEl.textContent = 'Starting camera...';
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: settings.facing, width: { ideal: 1280 }, height: { ideal: 720 } } });
+    if (my !== runId) { s.getTracks().forEach(t => t.stop()); return; }
+    stream = s; video.srcObject = s; await video.play();
+    idleEl.style.display = 'none'; setupTorch();
+    if (settings.ocr) getOcr().catch(e => { textEl.textContent = 'Text error: ' + (e.message || e); });
+    if (model && modelBase !== settings.quality) model = null;
+    if (!model) { statusEl.textContent = 'Loading detector, 10-30 seconds...'; model = await cocoSsd.load({ base: settings.quality }); modelBase = settings.quality; }
+    if (my !== runId) return;
+    statusEl.textContent = 'Ready'; speak('Ready', true);
+    loop(my); ocrTick(my);
+  } catch (err) { statusEl.textContent = 'Error: ' + err.message; console.error(err); stopAll(); }
+};
+function stopAll() {
+  running = false; runId++; clearTimeout(timer); clearTimeout(ocrTimer);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; video.srcObject = null; torchBtn.hidden = true;
+  ctx.clearRect(0, 0, canvas.width, canvas.height); idleEl.style.display = 'flex';
+  speechSynthesis.cancel(); speaking = false; prevWords = new Set();
+  for (const k in announced) delete announced[k];
+  for (const k in base) delete base[k];
+  releaseWakeLock(); startBtn.disabled = false; stopBtn.disabled = true;
+}
+stopBtn.onclick = () => { stopAll(); statusEl.textContent = 'Stopped'; };
+</script>
+</body>
+</html>
